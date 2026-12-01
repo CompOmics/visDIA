@@ -162,6 +162,83 @@ def cv_answer(
     return fig, table, sub
 
 
+SUBSET_PLACEHOLDER = "PEPTIDEK\nPEPM[Oxidation]TIDEK/2\nP12345\nsp|Q9*"
+
+
+def subset_answer(
+    rs: ResultSet,
+    text: Any,
+    stored: Any,
+    source: Any,
+    keys: Any,
+    need: Any,
+    t: float,
+    scheme: str,
+) -> tuple[Any, Any, Any, str, str]:
+    """(summary table, figure, per-precursor table, subtitle, count) of a pasted subset."""
+    entries = Q.subset_entries(text if isinstance(text, str) else "")
+    src = _source(rs, source)
+    accepted = _accepted(keys)
+    if not entries:
+        fig = empty_figure(
+            "Paste or type peptides, peptidoforms or proteins to see their CVs.", scheme, height=120
+        )
+        return None, fig, None, Q.SUBSET_RULE, ""
+    try:
+        m = Q.quant_matrix(rs, "precursor", src, accepted_at=t if accepted else None)
+    except ViewerError as exc:
+        return cards.note(str(exc), "orange"), empty_figure(str(exc), scheme), None, "", ""
+    proteins = Q.precursor_proteins(rs)
+    match = Q.match_subset(m.keys, entries, proteins)
+    conditions = Q.resolve_conditions(rs, stored)
+    colours = qf.condition_colours(conditions, list(m.runs))
+    all_runs = need != "two"
+    whole = Q.condition_cvs(m, conditions, all_runs=all_runs)
+    sub = Q.subset_matrix(m, match.rows)
+    part = Q.condition_cvs(sub, conditions, all_runs=all_runs)
+    table = Q.subset_table(sub, part, match, proteins)
+    order = {e: i for i, e in enumerate(entries)}
+    table = table.assign(_o=table["entry"].map(order)).sort_values(
+        ["_o", "peptidoform", "charge"], kind="stable"
+    )
+    missing = (
+        f"not identified: no precursor accepted at precursor_q ≤ {stop_label(t)} matches it"
+        if accepted
+        else "not identified: no quantified precursor matches it"
+    )
+    if any(not c.reason for c in whole.conditions):
+        summary = cards.cv_table(
+            {"subset": part, "precursor": whole},
+            colours,
+            nouns={"subset": "your precursors", "precursor": "all precursors"},
+        )
+    else:
+        summary = cards.note(
+            "No condition has two runs, so there is no CV: group the runs in the Conditions card.",
+            "orange",
+        )
+    fig = qf.subset_figure(whole, part, sub.keys, colours, scheme)
+    rows = cards.subset_rows(table, part, match.unmatched, colours, missing)
+    need_text = (
+        "each CV needs a value in every run of its condition"
+        if all_runs
+        else "each CV needs at least two values"
+    )
+    against = (
+        f"the precursors accepted at precursor_q ≤ {stop_label(t)}"
+        if accepted
+        else "every precursor with a value in any run"
+    )
+    subtitle = (
+        f"{Q.CV_RULE}; {need_text}. Quantity: {m.label}. Matched against {against}. "
+        "Grey: every precursor; dots: yours, the bar their median."
+    )
+    n_found = len(entries) - len(match.unmatched)
+    noun = "entry" if len(entries) == 1 else "entries"
+    count = f"{len(match.rows):,} precursors from {n_found:,} of {len(entries):,} {noun}"
+    return summary, fig, rows, subtitle, count
+
+
 def heat_answer(
     rs: ResultSet,
     stored: Any,
@@ -337,7 +414,16 @@ def hidden_parts(rs: ResultSet, scheme: str) -> Any:
     """
     parts: list[Any] = []
     if len(rs.runs) < 2:
-        parts += [html.Button(id="qq-cond-reset", n_clicks=0), html.Div(id="qq-cond-state")]
+        parts += [
+            html.Button(id="qq-cond-reset", n_clicks=0),
+            html.Div(id="qq-cond-state"),
+            dmc.Textarea(id="qq-subset-text", value=""),
+            graph("qq-subset", empty_figure("", scheme, height=40)),
+            *[
+                html.Div(id=i)
+                for i in ("qq-subset-summary", "qq-subset-rows", "qq-subset-sub", "qq-subset-count")
+            ],
+        ]
     if not rs.is_experiment:
         parts += [
             graph("qq-heat", empty_figure("", scheme, height=40)),
@@ -382,6 +468,51 @@ def single_cv_card(
             style={"display": "none"},
         ),
         help=f"{Q.CV_RULE}.",
+    )
+
+
+def subset_card(ctx: PageContext) -> Any:
+    """The CVs of the precursors the user lists, next to every precursor's (#374)."""
+    entry = dmc.Textarea(
+        id="qq-subset-text",
+        label="Your peptides or proteins",
+        description="One per line; a column pasted from a spreadsheet works.",
+        placeholder=SUBSET_PLACEHOLDER,
+        autosize=True,
+        minRows=7,
+        maxRows=16,
+        debounce=600,
+        persistence=True,
+        persistence_type="local",
+        size="xs",
+        radius="md",
+        className="qq-subset-input",
+    )
+    results = cards.loading(
+        html.Div(
+            [
+                html.Div(id="qq-subset-summary", className="qq-cv-table"),
+                graph("qq-subset", empty_figure("", ctx.scheme, height=120)),
+            ]
+        )
+    )
+    return cards.qq_section(
+        "CVs of your peptides",
+        dmc.Grid(
+            [
+                dmc.GridCol(entry, span={"base": 12, "lg": 3}),
+                dmc.GridCol(results, span={"base": 12, "lg": 9}),
+            ],
+            gutter="lg",
+        ),
+        cards.loading(html.Div(id="qq-subset-rows")),
+        count="",
+        count_id="qq-subset-count",
+        help=f"{Q.SUBSET_RULE} The CVs are those of the CV card (the same quantities, "
+        "conditions, keys and rule), for the precursors your entries name. This browser "
+        "keeps the list.",
+        subtitle="",
+        subtitle_id="qq-subset-sub",
     )
 
 
@@ -463,6 +594,7 @@ def layout(ctx: PageContext) -> Any:
                 gutter="lg",
             )
         )
+        rows.append(subset_card(ctx))
     if experiment:
         group = default_group(rs, ctx.query.get("group"), t)
         heat_card = cards.qq_section(
@@ -636,6 +768,26 @@ def register(app, get_rs, base: str) -> None:
     )
     def follow_cv(stored, source, keys, need, t, scheme):
         return cv_answer(get_rs(), stored, source, keys, need, parse_threshold(t), _scheme(scheme))
+
+    @app.callback(
+        Output("qq-subset-summary", "children"),
+        Output({"type": "fig", "name": "qq-subset"}, "figure", allow_duplicate=True),
+        Output("qq-subset-rows", "children"),
+        Output("qq-subset-sub", "children"),
+        Output("qq-subset-count", "children"),
+        Input("qq-subset-text", "value"),
+        Input(CONDITIONS_STORE, "data"),
+        Input("qq-source", "value"),
+        Input("qq-keys", "value"),
+        Input("qq-need", "value"),
+        Input("threshold", "data"),
+        State("scheme", "data"),
+        prevent_initial_call="initial_duplicate",
+    )
+    def follow_subset(text, stored, source, keys, need, t, scheme):
+        return subset_answer(
+            get_rs(), text, stored, source, keys, need, parse_threshold(t), _scheme(scheme)
+        )
 
     @app.callback(
         Output({"type": "fig", "name": "qq-heat"}, "figure", allow_duplicate=True),

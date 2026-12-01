@@ -342,6 +342,152 @@ def test_condition_cvs_of_the_mbr_fixture(open_fixture):
     assert z.n_cv == e.n_keys and np.allclose(z.cv, 0.0)
 
 
+# --------------------------------------------------------------------------- a subset
+
+
+def test_subset_entries():
+    text = ' PEPTIDEK\r\nP12345, sp|Q1|X_HUMAN;"AAAK/2"\tPEPTIDEK\n\n'
+    assert Q.subset_entries(text) == ["PEPTIDEK", "P12345", "sp|Q1|X_HUMAN", "AAAK/2"]
+    assert Q.subset_entries(None) == [] and Q.subset_entries(" \n,") == []
+
+
+SUBSET_KEYS = pd.DataFrame(
+    {
+        "peptidoform": [
+            "AAAK",
+            "AAAK",
+            "AAM[Oxidation]K",
+            "PEPM[Oxidation]TIDEK",
+            "PEPMTIDEK",
+            "[Acetyl]-PEPMTIDEK",
+            "QQQR",
+        ],
+        "charge": [2, 3, 2, 2, 2, 3, 2],
+    }
+)
+SUBSET_PROTEINS = pd.DataFrame(
+    {
+        "peptidoform": ["AAAK", "AAM[Oxidation]K", "PEPMTIDEK", "QQQR", "QQQR"],
+        "protein_group": [
+            "sp|P12345|ONE_HUMAN",
+            "sp|P12345|ONE_HUMAN",
+            "sp|P99999|TWO_HUMAN;sp|P88888|TRE_HUMAN",
+            "sp|Q11111|FOUR_YEAST",
+            None,
+        ],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("entry", "how", "rows"),
+    [
+        # A plain sequence: every peptidoform of it, modified or not, every charge.
+        ("pepmtidek", "sequence", [3, 4, 5]),
+        ("AAAK", "sequence", [0, 1]),
+        ("AAAK/3", "sequence", [1]),
+        # With its modifications: that peptidoform only.
+        ("PEPM[Oxidation]TIDEK", "peptidoform", [3]),
+        ("[acetyl]-PEPMTIDEK/3", "peptidoform", [5]),
+        ("[Acetyl]-PEPMTIDEK/2", "", []),
+        # Proteins: the accession, the entry name or the whole member, any case.
+        ("P12345", "protein", [0, 1, 2]),
+        ("one_human", "protein", [0, 1, 2]),
+        ("sp|P88888|TRE_HUMAN", "protein", [4]),
+        ("sp|P99999|TWO_HUMAN;sp|P88888|TRE_HUMAN", "protein", [4]),
+        ("P12345/2", "protein", [0, 2]),
+        # Wildcards.
+        ("PEP*", "sequence pattern", [3, 4, 5]),
+        ("PEPM[*]TIDEK", "peptidoform pattern", [3]),
+        ("*_YEAST", "protein pattern", [6]),
+        # Nothing.
+        ("NOTHERE", "", []),
+        ("P0000", "", []),
+    ],
+)
+def test_match_subset(entry, how, rows):
+    got = Q.match_subset(SUBSET_KEYS, [entry], SUBSET_PROTEINS)
+    assert got.entries.to_dict("records") == [{"entry": entry, "matched_as": how, "n": len(rows)}]
+    assert got.rows.tolist() == rows
+    assert got.unmatched == ([] if rows else [entry])
+
+
+def test_match_subset_keeps_the_first_entry_of_a_row():
+    got = Q.match_subset(SUBSET_KEYS, ["AAAK/2", "P12345", "x"], SUBSET_PROTEINS)
+    assert got.rows.tolist() == [0, 1, 2]
+    assert got.entry_of == ("AAAK/2", "P12345", "P12345")
+    assert got.entries["n"].tolist() == [1, 3, 0] and got.unmatched == ["x"]
+    # Without the protein table no entry is a protein.
+    assert Q.match_subset(SUBSET_KEYS, ["P12345"]).unmatched == ["P12345"]
+
+
+def test_subset_cvs_and_table_against_numpy():
+    rng = np.random.default_rng(3)
+    values = rng.lognormal(10, 1, size=(len(SUBSET_KEYS), 5))
+    values[1, 0] = np.nan
+    values[6, :] = np.nan
+    runs = ["a1", "a2", "a3", "b1", "b2"]
+    conditions = {"a1": "A", "a2": "A", "a3": "A", "b1": "B", "b2": "B"}
+    m = Q.QuantMatrix("precursor", "lfq", tuple(runs), SUBSET_KEYS.copy(), values)
+    match = Q.match_subset(SUBSET_KEYS, ["AAAK", "QQQR", "ZZZ"], SUBSET_PROTEINS)
+    sub = Q.subset_matrix(m, match.rows)
+    assert sub.keys["peptidoform"].tolist() == ["AAAK", "AAAK", "QQQR"]
+    for all_runs in (True, False):
+        cvs = Q.condition_cvs(sub, conditions, all_runs=all_runs)
+        table = Q.subset_table(sub, cvs, match, SUBSET_PROTEINS)
+        assert table["entry"].tolist() == ["AAAK", "AAAK", "QQQR"]
+        assert table["protein_group"].tolist() == ["sp|P12345|ONE_HUMAN"] * 2 + [
+            "sp|Q11111|FOUR_YEAST"
+        ]
+        for cond, cols in (("A", [0, 1, 2]), ("B", [3, 4])):
+            need = len(cols) if all_runs else 2
+            want = []
+            for i, row in enumerate(match.rows):
+                x = values[row, cols]
+                x = x[np.isfinite(x)]
+                assert table[f"n:{cond}"].iloc[i] == x.size
+                want.append(100 * np.std(x, ddof=1) / np.mean(x) if x.size >= need else np.nan)
+            assert np.allclose(table[f"cv:{cond}"], want, equal_nan=True, rtol=1e-12)
+            # The subset's CVs are the experiment's CVs of the same rows.
+            whole = Q.condition_cvs(m, conditions, all_runs=all_runs).of(cond)
+            mine = cvs.of(cond)
+            assert whole is not None and mine is not None
+            pick = dict(zip(whole.rows.tolist(), whole.cv, strict=True))
+            assert np.allclose(mine.cv, [pick[match.rows[r]] for r in mine.rows])
+    # AAAK charge 3 lacks run a1: no CV in A when every run is needed, one with two values.
+    assert np.isnan(Q.subset_table(sub, Q.condition_cvs(sub, conditions), match)["cv:A"][1])
+
+
+def test_subset_of_the_mbr_fixture(open_fixture):
+    rs = open_fixture("mbr")
+    m = Q.quant_matrix(rs, "precursor", "lfq")
+    proteins = Q.precursor_proteins(rs)
+    scored = _read(rs.scored.path, ["peptidoform", "protein_group", "label"])
+    assert set(proteins["peptidoform"]) == set(
+        scored.loc[scored["label"] == "target", "peptidoform"]
+    )
+    group = str(proteins["protein_group"].iloc[0])
+    accession = group.split(";")[0].split("|")[1]
+    match = Q.match_subset(m.keys, [accession, "NOTAPEPTIDE"], proteins)
+    forms = set(proteins.loc[proteins["protein_group"] == group, "peptidoform"])
+    assert set(m.keys["peptidoform"].iloc[match.rows]) == forms & set(m.keys["peptidoform"])
+    assert match.unmatched == ["NOTAPEPTIDE"]
+
+
+def test_suggest_conditions_from_run_names_without_files():
+    runs = [
+        SimpleNamespace(name=n, index=i, label=n) for i, n in enumerate(["A_01", "A_02", "B_01"])
+    ]
+    rs = SimpleNamespace(manifest=SimpleNamespace(inputs={}), runs=runs, is_experiment=True)
+    assert Q.suggest_conditions(rs) == {"A_01": "A", "A_02": "A", "B_01": "B"}
+
+
+def test_suggest_conditions_prefers_the_recorded_ones():
+    rs = _stub(["HeLa_ctrl_01.mzML", "HeLa_ctrl_02.mzML", "HeLa_treat_01.mzML"])
+    rs.manifest.experiment = {"conditions": {"r0": "control", "r2": " drug ", "r1": ""}}
+    assert Q.suggest_conditions(rs) == {"r0": "control", "r1": "ctrl", "r2": "drug"}
+
+
 # --------------------------------------------------------------------------- per run
 
 

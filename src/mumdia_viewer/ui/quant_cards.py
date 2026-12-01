@@ -341,10 +341,12 @@ def toolbar(ctx: PageContext) -> Any:
 
 
 SUGGESTION_TIP = (
-    "Suggested from the mzML file names of the manifest: the token after Condition (or "
-    "Cond), else the name without its replicate token (REP1, R2, run3, 01) and without the "
-    "tokens every run shares. Change a condition to group the runs your way: your choice is "
-    "kept in this browser (localStorage) and used by every CV on this page."
+    "The conditions the search was given (experiment.conditions of the manifest); for a "
+    "run without one, suggested from the mzML file names of the manifest: the token after "
+    "Condition (or Cond), else the name without its replicate token (REP1, R2, run3, 01) "
+    "and without the tokens every run shares. Change a condition to group the runs your "
+    "way: your choice is kept in this browser (localStorage) and used by every CV on this "
+    "page."
 )
 
 
@@ -427,8 +429,9 @@ def conditions_card(rs: ResultSet, suggestion: Mapping[str, str], files: Mapping
         className="qq-cond-row qq-cond-head",
     )
     how = html.Div(
-        "Each run's condition is suggested from its mzML file name: the token after "
-        "Condition, else the name without its replicate number. Type another name to "
+        "Each run's condition is the one the search was given, else suggested from its mzML "
+        "file name: the token after Condition, else the name without its replicate number. "
+        "Type another name to "
         "regroup the runs; the CVs, the matrix and the profile follow, and this browser "
         "keeps your choice.",
         className="qq-cond-how",
@@ -639,9 +642,14 @@ def states_table(states: pd.DataFrame | None, status: pd.DataFrame | None, t: fl
     )
 
 
-def cv_table(results: Mapping[str, CvResult | None], colours: Mapping[str, str]) -> Any:
-    """Per condition: its runs and, per level, the CVs, their median and the share at most 20%."""
-    levels = [lvl for lvl in ("precursor", "protein") if results.get(lvl) is not None]
+def cv_table(
+    results: Mapping[str, CvResult | None],
+    colours: Mapping[str, str],
+    nouns: Mapping[str, str] = LEVEL_NOUNS,
+) -> Any:
+    """Per condition: its runs and, per group of ``nouns`` (the levels by default), the CVs,
+    their median and the share at most 20%."""
+    levels = [lvl for lvl in nouns if results.get(lvl) is not None]
     if not levels:
         return None
     first = results[levels[0]]
@@ -651,8 +659,8 @@ def cv_table(results: Mapping[str, CvResult | None], colours: Mapping[str, str])
     for lvl in levels:
         top.append(
             _th(
-                LEVEL_NOUNS[lvl].capitalize(),
-                f"CVs of the {LEVEL_NOUNS[lvl]} (the viewer's)",
+                nouns[lvl].capitalize(),
+                f"CVs of the {nouns[lvl]} (the viewer's)",
                 numeric=False,
                 colSpan=3,
                 className="qq-group-th",
@@ -661,8 +669,7 @@ def cv_table(results: Mapping[str, CvResult | None], colours: Mapping[str, str])
         second += [
             _th(
                 "with a CV",
-                f"{LEVEL_NOUNS[lvl]} with the values a CV needs, of those with a "
-                "value in the condition",
+                f"{nouns[lvl]} with the values a CV needs, of those with a value in the condition",
             ),
             _th("median", "median CV"),
             _th("≤ 20%", "share of the CVs at most 20%"),
@@ -703,7 +710,7 @@ def cv_table(results: Mapping[str, CvResult | None], colours: Mapping[str, str])
                         cc.n_cv,
                         cc.n_with_value or 1,
                         colour,
-                        tip=f"{cc.n_cv:,} of the {cc.n_with_value:,} {LEVEL_NOUNS[lvl]} with a "
+                        tip=f"{cc.n_cv:,} of the {cc.n_with_value:,} {nouns[lvl]} with a "
                         f"value in condition {c.condition} have the {cc.need} values a CV needs",
                     ),
                     className="mv-num",
@@ -925,3 +932,82 @@ def open_button(base: str, group: str | None) -> Any:
         id="qq-open",
         className="qq-open",
     )
+
+
+SUBSET_ROWS = 500
+
+
+def subset_rows(
+    table: pd.DataFrame,
+    cvs: CvResult,
+    unmatched: Sequence[str],
+    colours: Mapping[str, str],
+    missing_text: str,
+) -> Any:
+    """One row per precursor of the subset (its CV and values in each condition), then one
+    row per entry that matched nothing, which says ``missing_text``."""
+    conds = [c for c in cvs.conditions if not c.reason]
+    head = [
+        _th("entry", "what you typed that named the precursor", numeric=False),
+        _th("precursor", "peptidoform/charge", numeric=False),
+        _th("protein group", numeric=False),
+    ]
+    for c in conds:
+        dot = html.Span(className="qq-dot", style={"background": colours.get(c.condition, "gray")})
+        head.append(
+            html.Th(
+                dmc.Tooltip(
+                    html.Span([dot, c.condition], className="qq-th qq-run-cell"),
+                    label=f"CV in condition {c.condition} (values / runs of the condition); "
+                    f"a CV needs {c.need} values",
+                ),
+                className="qq-th-cell mv-num",
+            )
+        )
+    body = []
+    for r in table.head(SUBSET_ROWS).to_dict("records"):
+        cells = [
+            dmc.TableTd(r["entry"], className="qq-mono"),
+            dmc.TableTd(f"{r['peptidoform']}/{int(r['charge'])}", className="qq-mono"),
+            dmc.TableTd(r["protein_group"], className="qq-mono qq-subset-group"),
+        ]
+        for c in conds:
+            cv, n = r[f"cv:{c.condition}"], int(r[f"n:{c.condition}"])
+            counted = html.Span(f" ({n}/{len(c.runs)})", className="qq-need")
+            text: Any = f"{cv:.1f}%" if math.isfinite(cv) else html.Span("no CV", className="qq-na")
+            cells.append(dmc.TableTd([text, counted], className="mv-num qq-nowrap"))
+        body.append(dmc.TableTr(cells))
+    for entry in unmatched:
+        body.append(
+            dmc.TableTr(
+                [
+                    dmc.TableTd(entry, className="qq-mono"),
+                    # html.Td: Mantine's TableTd takes no colSpan.
+                    html.Td(
+                        html.Span(missing_text, className="qq-na"),
+                        colSpan=2 + len(conds),
+                    ),
+                ]
+            )
+        )
+    table_el = dmc.Table(
+        [dmc.TableThead(dmc.TableTr(head)), dmc.TableTbody(body)],
+        highlightOnHover=True,
+        verticalSpacing=4,
+        horizontalSpacing="xs",
+        className="mv-table qq-table qq-subset-table",
+    )
+    out: list[Any] = [
+        html.Div(
+            dmc.TableScrollContainer(table_el, minWidth=560, type="native"),
+            className="qq-subset-scroll",
+        )
+    ]
+    if len(table) > SUBSET_ROWS:
+        out.append(
+            note(
+                f"The first {SUBSET_ROWS:,} of {len(table):,} precursors are listed; the "
+                "summary and the figure count them all."
+            )
+        )
+    return html.Div(out, className="qq-subset-rows")
