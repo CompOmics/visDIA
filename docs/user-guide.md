@@ -60,7 +60,7 @@ its token, on your own machine.
 | **Protein** | A protein group: its members, a verdict strip, linked peptides and precursors, sequence coverage, and the quantity per run (experiments). |
 | **Calibration** | RT anchors rebuilt with the engine's rule and checked against `cal.json`. The fitted map and the window. In-sample residuals, which are fit diagnostics, not error estimates. The RT error of accepted identifications. Fragment mass calibration. |
 | **Run QC** | TIC and base peak, identifications across RT, scan rate, isolation windows, peaks per MS2 spectrum (the `--top-peaks-ms2` check), and the charge, length, missed-cleavage and modification distributions. |
-| **Quant QC** | Quantity distributions, missing values, quant states, CVs within conditions, the LFQ matrix and protein profiles. Conditions are suggested from the mzML names and can be edited. |
+| **Quant QC** | Quantity distributions, missing values, quant states, CVs within conditions, the CVs of a list of peptides or proteins you paste next to every precursor's, the LFQ matrix and protein profiles. Conditions are the ones the search was given, else suggested from the mzML (or run) names, and can be edited. |
 | **Condition ratios** | log2 A/B per species (by protein-name suffix), with expected ratios you enter. |
 | **Spectrum browser** | Any scan by index or RT, stepping within its window, and the candidates near it with their fragment matches. |
 | **Across runs** | One precursor in every run of an experiment: XICs, quantities with MBR transfers, q values, and a run x fragment map of the fragment areas with the fragments each quantity used outlined. Open it from the precursor page. |

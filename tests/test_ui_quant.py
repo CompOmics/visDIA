@@ -190,6 +190,55 @@ def test_cv_callback_follows_the_stored_conditions(open_fixture):
     assert "one run" in json.dumps(out)
 
 
+def test_subset_answer(open_fixture):
+    rs = open_fixture("mbr")
+    stored = {"a": "X", "c": "X"}
+    m = Q.quant_matrix(rs, "precursor", "lfq")
+    both = np.flatnonzero(np.isfinite(m.values).all(axis=1))
+    form, charge = m.keys["peptidoform"].iloc[both[0]], int(m.keys["charge"].iloc[both[0]])
+    text = f"{form}/{charge}\nNOTAPEPTIDE\n"
+    summary, fig, rows, sub, count = quant.subset_answer(
+        rs, text, stored, "lfq", "all", "all", 0.01, "light"
+    )
+    x = m.values[both[0]]
+    cv = 100 * np.std(x, ddof=1) / np.mean(x)
+    body = _text(rows)
+    assert f"{cv:.1f}%" in body and "(2/2)" in body
+    assert "NOTAPEPTIDE" in body and "not identified" in body
+    assert count == "1 precursors from 1 of 2 entries"
+    assert "MaxLFQ" in sub and "n - 1" in sub and "every run" in sub
+    assert "your precursors" in _text(summary) and "all precursors" in _text(summary)
+    assert any(t.mode == "markers" for t in fig.data)
+    # Accepted keys say what "not identified" means; one run per condition gives no CV.
+    summary, _, rows, _, _ = quant.subset_answer(
+        rs, "NOTAPEPTIDE", {}, "quant", "accepted", "all", 0.01, "light"
+    )
+    assert "precursor_q" in _text(rows) and "Conditions card" in _text(summary)
+    # Nothing typed: the rule, no table.
+    summary, fig, rows, sub, count = quant.subset_answer(
+        rs, " \n", stored, "lfq", "all", "all", 0.01, "light"
+    )
+    assert summary is None and rows is None and count == "" and sub == Q.SUBSET_RULE
+
+
+def test_subset_callback(open_fixture):
+    rs = open_fixture("mbr")
+    app = create_app(rs, url_base="/")
+    key = _key(app, "qq-subset-summary.children")
+    inputs = [
+        {"id": "qq-subset-text", "property": "value", "value": "*"},
+        {"id": "mv-conditions", "property": "data", "value": {"a": "X", "c": "X"}},
+        {"id": "qq-source", "property": "value", "value": "lfq"},
+        {"id": "qq-keys", "property": "value", "value": "all"},
+        {"id": "qq-need", "property": "value", "value": "two"},
+        {"id": "threshold", "property": "data", "value": 0.01},
+    ]
+    state = [{"id": "scheme", "property": "data", "value": "dark"}]
+    out = json.dumps(_post(app.server.test_client(), key, inputs, state))
+    n = Q.quant_matrix(rs, "precursor", "lfq").n_keys
+    assert f"{n:,} precursors from 1 of 1 entry" in out
+
+
 def test_search_callback(open_fixture):
     rs = open_fixture("experiment")
     app = create_app(rs, url_base="/")

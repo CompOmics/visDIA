@@ -24,17 +24,19 @@ recomputed, and nothing is written anywhere.
 
 from __future__ import annotations
 
+import fnmatch
 import math
 import re
 import threading
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from .compare import strip_sequence
 from .discovery import ResultSet, Run
 from .duck import sql_ident, sql_path
 from .errors import ArtifactNotFound, ViewerError
@@ -52,19 +54,23 @@ from .quant import (
 __all__ = [
     "LEVELS",
     "SOURCES",
+    "SUBSET_RULE",
     "ConditionCv",
     "CvResult",
     "Distribution",
     "Heatmap",
     "ProteinProfile",
     "QuantMatrix",
+    "SubsetMatch",
     "accepted_keys",
     "accepted_quant_states",
     "condition_cvs",
     "condition_groups",
     "find_groups",
     "heatmap",
+    "match_subset",
     "missing_by_run",
+    "precursor_proteins",
     "protein_profile",
     "quant_matrix",
     "quantity_distribution",
@@ -74,6 +80,9 @@ __all__ = [
     "size_factors",
     "species_of",
     "status_matrix",
+    "subset_entries",
+    "subset_matrix",
+    "subset_table",
     "suggest_conditions",
 ]
 
@@ -207,9 +216,13 @@ def _common_suffix(lists: Sequence[Sequence[str]], prefix: int) -> int:
 
 
 def suggest_conditions(rs: ResultSet) -> dict[str, str]:
-    """A condition for every run, suggested from the mzML file names of the manifest.
+    """A condition for every run: the one the manifest records, else one suggested from
+    the mzML file names of the manifest.
 
-    The rule, applied to the file name of each run (:func:`run_files`):
+    A run with a condition under ``experiment.conditions`` of the manifest (MuMDIA writes
+    it when the search was given conditions: ``--condition``, a sample sheet or the
+    configuration) takes it. The rule for the others, applied to the file name of each run
+    (:func:`run_files`):
 
     1. The name is cut at its extension (and a ``.gz``-like compression suffix) and split
        into tokens at ``_``, ``-``, ``.`` and spaces.
@@ -223,7 +236,9 @@ def suggest_conditions(rs: ResultSet) -> dict[str, str]:
        ``treat``.
     4. A run whose name leaves nothing in step 3 (every run shares it, for example a
        single run) takes its name after the replicate token is removed.
-    5. A run without a recorded mzML file takes its run name.
+    5. A run without a recorded mzML file is suggested from its run name by the same
+       rule (``A_01`` and ``B_02`` give ``A`` and ``B``); a single run without a name
+       takes its label.
 
     The suggestion is a starting point for the user, who can change it; the viewer keeps
     the user's choice in the browser (``resolve_conditions``).
@@ -232,7 +247,8 @@ def suggest_conditions(rs: ResultSet) -> dict[str, str]:
     out: dict[str, str] = {}
     cores: dict[str, list[str]] = {}
     for run in rs.runs:
-        name = files.get(run.name)
+        # Without a recorded file, the run's name (MuMDIA 0.10 derives it from the input).
+        name = files.get(run.name) or run.name
         tokens = _tokens(name) if name else []
         if not tokens:
             out[run.name] = run.label
@@ -249,6 +265,12 @@ def suggest_conditions(rs: ResultSet) -> dict[str, str]:
         for run_name, tokens in cores.items():
             rest = tokens[prefix : len(tokens) - suffix]
             out[run_name] = "_".join(rest) if rest else "_".join(tokens)
+    recorded = (getattr(rs.manifest, "experiment", None) or {}).get("conditions")
+    if isinstance(recorded, Mapping):
+        for run in rs.runs:
+            value = recorded.get(run.name)
+            if isinstance(value, str) and value.strip():
+                out[run.name] = value.strip()
     return {run.name: out[run.name] for run in rs.runs}
 
 
@@ -812,6 +834,165 @@ def condition_cvs(
         rule=f"{CV_RULE}; {need_text}",
         label=m.label,
     )
+
+
+# --------------------------------------------------------------------------- a subset
+
+_ENTRY_SPLIT = re.compile(r"[\s,;]+")
+_CHARGE = re.compile(r"^(.+?)/(\d+)$")
+SUBSET_RULE = (
+    "One entry per line (or separated by spaces, commas or semicolons), any case. A plain "
+    "sequence (PEPTIDEK) matches every peptidoform of that sequence, modified or not; a "
+    "peptidoform with its modifications (PEPM[Oxidation]TIDEK) matches that peptidoform; "
+    "/2 after either keeps charge 2 only. An entry that matches no precursor is taken as a "
+    "protein: an accession of the protein group (sp|P12345|NAME_HUMAN matches P12345, "
+    "NAME_HUMAN or the whole name) gives every precursor of its groups. * and ? are "
+    "wildcards, for any of the three."
+)
+
+
+def subset_entries(text: str | None) -> list[str]:
+    """The entries of a pasted list, in order and without duplicates (:data:`SUBSET_RULE`)."""
+    parts = (p.strip("\"'") for p in _ENTRY_SPLIT.split(text or ""))
+    return list(dict.fromkeys(p for p in parts if p))
+
+
+def precursor_proteins(rs: ResultSet) -> pd.DataFrame:
+    """``peptidoform`` and ``protein_group`` of the scored table's target rows (distinct)."""
+    handle = rs.scored.parquet()
+    column = next((c for c in ("protein_group", "protein") if handle.has_column(c)), None)
+    if column is None:
+        return pd.DataFrame({"peptidoform": [], "protein_group": []}, dtype=object)
+
+    def build() -> pd.DataFrame:
+        return rs.duck.df(
+            f"SELECT DISTINCT peptidoform, {sql_ident(column)} AS protein_group "
+            "FROM read_parquet(?) WHERE label = 'target' AND peptidoform IS NOT NULL",
+            [sql_path(rs.scored.require())],
+        )
+
+    return _memo(rs, ("quantqc.proteins", rs.scored.identity(), column), build)
+
+
+@dataclass(frozen=True)
+class SubsetMatch:
+    """The precursors of a matrix that a list of entries names.
+
+    ``entries`` has one row per entry: ``entry``, ``matched_as`` (``sequence``,
+    ``peptidoform``, ``protein``, a ``... pattern`` of one of them, or ``""``) and ``n``,
+    the precursors it matched. ``rows`` are the matched rows of the matrix (ascending) and
+    ``entry_of`` the first entry that matched each of them.
+    """
+
+    entries: pd.DataFrame
+    rows: np.ndarray
+    entry_of: tuple[str, ...]
+
+    @property
+    def unmatched(self) -> list[str]:
+        return self.entries.loc[self.entries["n"] == 0, "entry"].tolist()
+
+
+def _index_of(values: Sequence[str]) -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {}
+    for i, v in enumerate(values):
+        out.setdefault(v, []).append(i)
+    return out
+
+
+def _lookup(index: dict[str, list[int]], needle: str) -> list[int]:
+    if "*" in needle or "?" in needle:
+        # A modification's [...] is text here, not a character class.
+        pattern = re.compile(fnmatch.translate(needle.replace("[", "[[]")), re.IGNORECASE)
+        return [i for key, rows in index.items() if pattern.match(key) for i in rows]
+    return index.get(needle, [])
+
+
+def match_subset(
+    keys: pd.DataFrame, entries: Sequence[str], proteins: pd.DataFrame | None = None
+) -> SubsetMatch:
+    """Match ``entries`` to precursor ``keys`` (peptidoform, charge) by :data:`SUBSET_RULE`.
+
+    ``proteins`` maps a peptidoform to its protein groups (:func:`precursor_proteins`);
+    without it no entry matches as a protein.
+    """
+    forms = keys["peptidoform"].astype(str).tolist()
+    charges = keys["charge"].to_numpy(dtype=np.int64)
+    by_form = _index_of([f.upper() for f in forms])
+    by_seq = _index_of([strip_sequence(f).upper() for f in forms])
+    by_protein: dict[str, list[int]] = {}
+    if proteins is not None and len(proteins):
+        row_of = _index_of(forms)
+        for form, group in zip(proteins["peptidoform"], proteins["protein_group"], strict=True):
+            rows = row_of.get(str(form))
+            if not rows or not isinstance(group, str) or not group:
+                continue
+            names = {group.upper()}
+            for member in group.split(";"):
+                names |= {member.upper(), *(p.upper() for p in member.split("|") if p)}
+            for name in names:
+                by_protein.setdefault(name, []).extend(rows)
+    found: dict[int, str] = {}
+    table = []
+    for entry in entries:
+        m = _CHARGE.match(entry)
+        base, charge = (m.group(1), int(m.group(2))) if m else (entry, None)
+        needle = base.upper()
+        wild = "*" in needle or "?" in needle
+        plain = strip_sequence(base) == base
+        how, rows = "", []
+        for name, index in (
+            ("sequence" if plain else "peptidoform", by_seq if plain else by_form),
+            ("protein", by_protein),
+        ):
+            rows = sorted(set(_lookup(index, needle)))
+            if charge is not None:
+                rows = [r for r in rows if charges[r] == charge]
+            if rows:
+                how = f"{name} pattern" if wild else name
+                break
+        for r in rows:
+            found.setdefault(r, entry)
+        table.append({"entry": entry, "matched_as": how, "n": len(rows)})
+    rows_out = np.array(sorted(found), dtype=np.int64)
+    return SubsetMatch(
+        entries=pd.DataFrame(table, columns=["entry", "matched_as", "n"]),
+        rows=rows_out,
+        entry_of=tuple(found[int(r)] for r in rows_out),
+    )
+
+
+def subset_matrix(m: QuantMatrix, rows: np.ndarray) -> QuantMatrix:
+    """The rows ``rows`` of ``m``; its CVs are :func:`condition_cvs` of the result."""
+    return replace(
+        m,
+        keys=m.keys.iloc[rows].reset_index(drop=True),
+        values=m.values[rows],
+        transferred=None if m.transferred is None else m.transferred[rows],
+    )
+
+
+def subset_table(
+    sub: QuantMatrix, cvs: CvResult, match: SubsetMatch, proteins: pd.DataFrame | None = None
+) -> pd.DataFrame:
+    """One row per precursor of ``sub``: the entry that named it, its keys and protein
+    groups, and per condition its CV (``cv:<condition>``, NaN without one) and its number
+    of values (``n:<condition>``)."""
+    out = sub.keys[["peptidoform", "charge"]].reset_index(drop=True).copy()
+    out.insert(0, "entry", list(match.entry_of))
+    groups: dict[str, str] = {}
+    if proteins is not None and len(proteins):
+        for form, g in proteins.dropna().groupby("peptidoform")["protein_group"]:
+            groups[str(form)] = ";".join(sorted(set(map(str, g))))
+    out["protein_group"] = [groups.get(f, "") for f in out["peptidoform"].astype(str)]
+    col = {run: j for j, run in enumerate(sub.runs)}
+    for c in cvs.conditions:
+        x = sub.values[:, [col[r] for r in c.runs]]
+        cv = np.full(sub.n_keys, np.nan)
+        cv[c.rows] = c.cv
+        out[f"cv:{c.condition}"] = cv
+        out[f"n:{c.condition}"] = np.isfinite(x).sum(axis=1).astype(np.int64)
+    return out
 
 
 # --------------------------------------------------------------------------- per run

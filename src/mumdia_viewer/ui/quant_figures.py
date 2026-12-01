@@ -433,6 +433,94 @@ def cv_figure(
     return fig, above
 
 
+EXPERIMENT_GREY = "#868e96"
+
+
+def subset_figure(
+    whole: CvResult,
+    part: CvResult,
+    keys: pd.DataFrame,
+    colours: Mapping[str, str],
+    scheme: str = "light",
+    *,
+    height: int = 320,
+) -> go.Figure:
+    """Per condition: the CVs of every precursor (grey violin, the viewer's histogram) and
+    the CV of each precursor of the subset (a dot), with the subset's median as a dash."""
+    conds = [c for c in whole.conditions if not c.reason]
+    if not any(c.n_cv for c in conds):
+        return empty_figure("no CV: no condition has enough values", scheme, height=height)
+    every = np.concatenate([c.cv for c in conds if c.n_cv])
+    mine = np.concatenate([p.cv for p in part.conditions if p.n_cv] or [np.zeros(0)])
+    top = max(40.0, min(150.0, math.ceil(np.percentile(every, 98) / 10.0) * 10.0))
+    if mine.size:
+        top = max(top, math.ceil(float(mine.max()) * 1.05 / 10.0) * 10.0)
+    edges = np.linspace(0.0, top, 61)
+    fig = make_subplots(rows=1, cols=1)
+    rng = np.random.default_rng(0)  # a fixed jitter: the same dots on every redraw
+    for i, c in enumerate(conds):
+        if c.n_cv:
+            q25, q50, q75 = np.percentile(c.cv, [25, 50, 75])
+            _violin(
+                fig,
+                i,
+                np.histogram(np.clip(c.cv, 0, top), bins=edges)[0],
+                edges,
+                EXPERIMENT_GREY,
+                f"<b>all precursors, condition {c.condition}</b><br>{c.n_cv:,} with a CV"
+                f"<br>median CV {q50:.1f}%<br>25th to 75th percentile {q25:.1f}% to {q75:.1f}%",
+                col=1,
+                name="all precursors",
+                legend=i == 0,
+            )
+            _box(fig, i, q25, q50, q75, EXPERIMENT_GREY, 1)
+        p = part.of(c.condition)
+        if p is None or not p.n_cv:
+            continue
+        colour = colours.get(c.condition, theme.SERIES[i % len(theme.SERIES)])
+        sub = keys.iloc[p.rows]
+        text = [
+            f"<b>{f}/{int(z)}</b><br>CV {v:.1f}% in condition {c.condition}"
+            for f, z, v in zip(sub["peptidoform"], sub["charge"], p.cv, strict=True)
+        ]
+        fig.add_trace(
+            go.Scatter(
+                x=i + rng.uniform(-0.14, 0.14, p.n_cv),
+                y=p.cv,
+                mode="markers",
+                marker=dict(color=colour, size=7, line=dict(color="#ffffff", width=0.8)),
+                hoverinfo="text",
+                text=text,
+                name=f"yours, {c.condition}",
+                showlegend=False,
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[i - 0.24, i + 0.24],
+                y=[p.median, p.median],
+                mode="lines",
+                line=dict(color=colour, width=3),
+                hoverinfo="text",
+                text=f"median CV of your {p.n_cv:,} precursors: {p.median:.1f}%",
+                name="your median",
+                showlegend=False,
+            ),
+            row=1,
+            col=1,
+        )
+    fig.update_xaxes(
+        tickvals=list(range(len(conds))),
+        ticktext=[c.condition for c in conds],
+        range=[-0.6, len(conds) - 0.4],
+        showgrid=False,
+    )
+    fig.update_yaxes(range=[0, top], ticksuffix="%", title_text="CV")
+    return themed(fig, scheme, height=height, margin=dict(l=56, r=12, t=30, b=32))
+
+
 def heatmap_figure(
     h: Heatmap,
     colours: Mapping[str, str],

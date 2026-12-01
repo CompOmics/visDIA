@@ -316,3 +316,12 @@
 .qq-states .mv-spark-cell {
   gap: 5px;
 }
+
+/* CVs of your peptides: a long list scrolls inside the card. */
+.qq-subset-scroll {
+  max-height: 520px;
+  overflow-y: auto;
+}
+.qq-nowrap {
+  white-space: nowrap;
+}
