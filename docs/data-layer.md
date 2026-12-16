@@ -97,7 +97,7 @@ schema whose 3D versions have none infers the diaPASEF version.
 | `peptide_quant` | 2; 3 (`first_pass_id`), 4 (`q1_quant`) | |
 | `protein_group_quant` | 2 | |
 | `fragment_quant` | 1; 5, 6 (the cross-run export; 6 under a pattern rule) | an experiment's run tables are the cross-run step's first pass |
-| `quant_fragments` | 1 | written under `quant.fragment_detail` |
+| `quant_fragments` | 1, 2 | written under `quant.fragment_detail`; v2 appends the nullable `apex_intensity` |
 | every other artifact | 1 | |
 
 The diaPASEF versions are what MuMDIA ≥0.7 writes for a native Bruker `.d` (timsrust) and
