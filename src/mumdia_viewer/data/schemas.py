@@ -51,10 +51,14 @@ RELEASED: dict[str, frozenset[int]] = {
 # Versions added by releases after v0.5.0 on every kind of input: the cross-run export of a
 # pattern rule (``fragment_quant`` v6, MuMDIA 0.9.0; written by the cross-run step of an
 # experiment, never by a single run's final quant) and the account of the fragments behind
-# each quantity (``quant_fragments`` v1, ``quant.fragment_detail``).
+# each quantity (``quant_fragments``, ``quant.fragment_detail``). ``quant_fragments`` v2
+# appends ``apex_intensity``, each fragment's raw trace value at the sample nearest the
+# candidate's reported integration apex, nullable for a fragment with an empty trace or a
+# candidate with no finite apex. Every v1 column keeps its meaning and position, and the
+# viewer reads the columns it needs by name, so both versions are read the same way.
 LATER: dict[str, frozenset[int]] = {
     "fragment_quant": frozenset({6}),
-    "quant_fragments": frozenset({1}),
+    "quant_fragments": frozenset({1, 2}),
     # The MS1 isotope-envelope columns ``ms1e_*`` (``features.ms1_envelope``, any input
     # without 1/K0) and the quant flags ``first_pass_id`` (v3, ``mbr.first_pass_flag``) and
     # ``q1_quant`` (v4, ``quant.q1_fragments``). The viewer reads columns by name.

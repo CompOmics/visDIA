@@ -64,11 +64,14 @@ def _text(tree) -> str:
 def test_the_new_schema_versions_are_read():
     assert 6 in supported_versions("fragment_quant")
     assert {1, 5} <= supported_versions("fragment_quant")
-    assert supported_versions("quant_fragments") == frozenset({1})
+    # v2 appends ``apex_intensity``; v1 tables stay readable, and an unknown version is
+    # still refused rather than guessed at.
+    assert supported_versions("quant_fragments") == frozenset({1, 2})
     check_version("fragment_quant", 6, where="x")
     check_version("quant_fragments", 1, where="x")
-    with pytest.raises(SchemaVersionError, match="quant_fragments schema version 2"):
-        check_version("quant_fragments", 2, where="x")
+    check_version("quant_fragments", 2, where="x")
+    with pytest.raises(SchemaVersionError, match="quant_fragments schema version 3"):
+        check_version("quant_fragments", 3, where="x")
 
 
 # --------------------------------------------------------------------------- the engine's table
